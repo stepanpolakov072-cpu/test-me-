@@ -1,0 +1,2187 @@
+--[[
+    RoChess Mobile 3.0
+    Standalone Luau chess assistant for a local Roblox chessboard.
+
+    Features:
+      * Self-contained legal chess move generation (castling, en-passant, promotions).
+      * FEN load/save and validation.
+      * Iterative-deepening negamax, alpha-beta pruning, quiescence search,
+        transposition table, move ordering, killer/history heuristics.
+      * Best-move hints and a local analysis board.
+      * Auto-play only on this script's own board; it does not click or move
+        pieces in another Roblox experience.
+      * Optional VortexBot adapter. The built-in engine is always the fallback.
+
+    Install:
+      Run this file as a LocalScript in your own Roblox experience, or execute
+      it in a compatible local Lua environment that provides Roblox services.
+
+    Notice:
+      Engine strength depends on available CPU time and configured depth.
+      A closed VortexBot module cannot be modified by this script.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    warn("[RoChess] LocalPlayer is unavailable. Run this from a client context.")
+    return
+end
+
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local GUI_NAME = "RoChessMobile3"
+
+local CONFIG = {
+    WindowWidth = 390,
+    WindowHeight = 690,
+    MinimumScale = 0.55,
+    MaximumScale = 1.0,
+    BoardSize = 344,
+    SearchDepths = {
+        { depth = 2, seconds = 0.20, label = "Fast" },
+        { depth = 3, seconds = 0.45, label = "Normal" },
+        { depth = 4, seconds = 0.90, label = "Strong" },
+        { depth = 5, seconds = 1.80, label = "Deep" },
+        { depth = 6, seconds = 3.00, label = "Max" },
+    },
+    MultiPV = 3,
+    SearchYieldNodes = 1024,
+    MaximumHistory = 160,
+    MaximumVisibleMoves = 10,
+    UseExternalVortexBot = true,
+    RunSelfTests = true,
+}
+
+local COLORS = {
+    Background = Color3.fromRGB(20, 23, 29),
+    Header = Color3.fromRGB(31, 36, 45),
+    Panel = Color3.fromRGB(39, 45, 56),
+    PanelAlt = Color3.fromRGB(48, 55, 67),
+    Text = Color3.fromRGB(242, 244, 247),
+    Muted = Color3.fromRGB(157, 165, 178),
+    Accent = Color3.fromRGB(132, 190, 86),
+    AccentDark = Color3.fromRGB(77, 125, 53),
+    Red = Color3.fromRGB(216, 80, 80),
+    Yellow = Color3.fromRGB(239, 188, 75),
+    Blue = Color3.fromRGB(85, 163, 220),
+    LightSquare = Color3.fromRGB(224, 218, 198),
+    DarkSquare = Color3.fromRGB(105, 132, 111),
+    Selected = Color3.fromRGB(236, 194, 77),
+    Legal = Color3.fromRGB(117, 179, 105),
+    BestFrom = Color3.fromRGB(89, 169, 220),
+    BestTo = Color3.fromRGB(145, 207, 100),
+}
+
+local PIECE_GLYPHS = {
+    K = "♔", Q = "♕", R = "♖", B = "♗", N = "♘", P = "♙",
+    k = "♚", q = "♛", r = "♜", b = "♝", n = "♞", p = "♟",
+}
+
+local START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+local FILES = "abcdefgh"
+local PIECE_VALUES = { p = 100, n = 320, b = 335, r = 500, q = 950, k = 0 }
+local PROMOTION_ORDER = { "q", "r", "b", "n" }
+local INF = 1000000
+local MATE_SCORE = 100000
+local MAX_PLY = 96
+
+local function clamp(value, minimum, maximum)
+    return math.max(minimum, math.min(maximum, value))
+end
+
+local function isInteger(value)
+    return type(value) == "number" and value == math.floor(value)
+end
+
+local function splitWords(value)
+    local result = {}
+    for word in tostring(value):gmatch("%S+") do
+        result[#result + 1] = word
+    end
+    return result
+end
+
+local function copyArray(source)
+    local result = {}
+    for index = 1, #source do
+        result[index] = source[index]
+    end
+    return result
+end
+
+
+local function square(file, rank)
+    if file < 0 or file > 7 or rank < 0 or rank > 7 then
+        return nil
+    end
+    return rank * 8 + file + 1
+end
+
+local function coordinates(index)
+    if not isInteger(index) or index < 1 or index > 64 then
+        return nil, nil
+    end
+    local zero = index - 1
+    return zero % 8, math.floor(zero / 8)
+end
+
+local function squareName(index)
+    local file, rank = coordinates(index)
+    if not file then
+        return "??"
+    end
+    return FILES:sub(file + 1, file + 1) .. tostring(rank + 1)
+end
+
+local function parseSquare(name)
+    if type(name) ~= "string" or #name ~= 2 then
+        return nil
+    end
+    local file = FILES:find(name:sub(1, 1), 1, true)
+    local rank = tonumber(name:sub(2, 2))
+    if not file or not rank or rank < 1 or rank > 8 then
+        return nil
+    end
+    return square(file - 1, rank - 1)
+end
+
+local function isWhitePiece(piece)
+    return type(piece) == "string" and piece ~= "" and piece:match("%u") ~= nil
+end
+
+local function isBlackPiece(piece)
+    return type(piece) == "string" and piece ~= "" and piece:match("%l") ~= nil
+end
+
+local function pieceColor(piece)
+    if isWhitePiece(piece) then
+        return true
+    end
+    if isBlackPiece(piece) then
+        return false
+    end
+    return nil
+end
+
+local function pieceType(piece)
+    return string.lower(piece or "")
+end
+
+local function opposite(color)
+    return not color
+end
+
+local function clonePosition(position)
+    return {
+        board = copyArray(position.board),
+        whiteToMove = position.whiteToMove,
+        castling = position.castling,
+        enPassant = position.enPassant,
+        halfmove = position.halfmove,
+        fullmove = position.fullmove,
+    }
+end
+
+local function fenToPosition(fen)
+    if type(fen) ~= "string" then
+        return nil, "FEN must be a string"
+    end
+    local fields = splitWords(fen)
+    if #fields ~= 6 then
+        return nil, "FEN must contain six fields"
+    end
+
+    local ranks = {}
+    for rankText in fields[1]:gmatch("[^/]+") do
+        ranks[#ranks + 1] = rankText
+    end
+    if #ranks ~= 8 then
+        return nil, "Piece placement must contain eight ranks"
+    end
+
+    local board = {}
+    for index = 1, 64 do
+        board[index] = ""
+    end
+
+    local allowedPieces = "KQRBNPkqrbnp"
+    local whiteKings = 0
+    local blackKings = 0
+
+    for fenRank = 1, 8 do
+        local file = 0
+        local rankText = ranks[fenRank]
+        for character in rankText:gmatch(".") do
+            local number = tonumber(character)
+            if number then
+                if number < 1 or number > 8 then
+                    return nil, "Invalid empty-square count"
+                end
+                file = file + number
+            elseif allowedPieces:find(character, 1, true) then
+                if file > 7 then
+                    return nil, "Rank contains more than eight squares"
+                end
+                local targetRank = 8 - fenRank
+                local index = square(file, targetRank)
+                board[index] = character
+                file = file + 1
+                if character == "K" then
+                    whiteKings = whiteKings + 1
+                elseif character == "k" then
+                    blackKings = blackKings + 1
+                end
+            else
+                return nil, "Invalid piece character: " .. character
+            end
+        end
+        if file ~= 8 then
+            return nil, "Each FEN rank must describe exactly eight squares"
+        end
+    end
+
+    if whiteKings ~= 1 or blackKings ~= 1 then
+        return nil, "FEN must contain exactly one white king and one black king"
+    end
+
+    if fields[2] ~= "w" and fields[2] ~= "b" then
+        return nil, "Active color must be w or b"
+    end
+
+    local castling = fields[3]
+    if castling ~= "-" and not castling:match("^[KQkq]+$") then
+        return nil, "Invalid castling rights"
+    end
+    local seenCastling = {}
+    for character in castling:gmatch(".") do
+        if seenCastling[character] then
+            return nil, "Duplicate castling right"
+        end
+        seenCastling[character] = true
+    end
+
+    local enPassant = nil
+    if fields[4] ~= "-" then
+        enPassant = parseSquare(fields[4])
+        if not enPassant then
+            return nil, "Invalid en-passant square"
+        end
+        local _, epRank = coordinates(enPassant)
+        if epRank ~= 2 and epRank ~= 5 then
+            return nil, "En-passant target must be on rank 3 or 6"
+        end
+    end
+
+    local halfmove = tonumber(fields[5])
+    local fullmove = tonumber(fields[6])
+    if not isInteger(halfmove) or halfmove < 0 then
+        return nil, "Halfmove clock must be a non-negative integer"
+    end
+    if not isInteger(fullmove) or fullmove < 1 then
+        return nil, "Fullmove number must be a positive integer"
+    end
+
+    return {
+        board = board,
+        whiteToMove = fields[2] == "w",
+        castling = castling == "-" and "" or castling,
+        enPassant = enPassant,
+        halfmove = halfmove,
+        fullmove = fullmove,
+    }
+end
+
+local function positionToFen(position)
+    local rankTexts = {}
+    for rank = 7, 0, -1 do
+        local empty = 0
+        local text = ""
+        for file = 0, 7 do
+            local piece = position.board[square(file, rank)]
+            if piece == "" then
+                empty = empty + 1
+            else
+                if empty > 0 then
+                    text = text .. tostring(empty)
+                    empty = 0
+                end
+                text = text .. piece
+            end
+        end
+        if empty > 0 then
+            text = text .. tostring(empty)
+        end
+        rankTexts[#rankTexts + 1] = text
+    end
+
+    local castling = position.castling
+    if castling == "" then
+        castling = "-"
+    else
+        local ordered = ""
+        for character in "KQkq":gmatch(".") do
+            if castling:find(character, 1, true) then
+                ordered = ordered .. character
+            end
+        end
+        castling = ordered
+    end
+
+    return table.concat(rankTexts, "/")
+        .. (position.whiteToMove and " w " or " b ")
+        .. castling
+        .. " " .. (position.enPassant and squareName(position.enPassant) or "-")
+        .. " " .. tostring(position.halfmove)
+        .. " " .. tostring(position.fullmove)
+end
+
+local function positionKey(position)
+    local fields = splitWords(positionToFen(position))
+    return table.concat({ fields[1], fields[2], fields[3], fields[4] }, " ")
+end
+
+local KNIGHT_STEPS = {
+    { 1, 2 }, { 2, 1 }, { 2, -1 }, { 1, -2 },
+    { -1, -2 }, { -2, -1 }, { -2, 1 }, { -1, 2 },
+}
+
+local KING_STEPS = {
+    { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 },
+    { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 },
+}
+
+local BISHOP_DIRECTIONS = { { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 } }
+local ROOK_DIRECTIONS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+local QUEEN_DIRECTIONS = {
+    { 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 },
+    { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+}
+
+local function findKing(position, white)
+    local wanted = white and "K" or "k"
+    for index = 1, 64 do
+        if position.board[index] == wanted then
+            return index
+        end
+    end
+    return nil
+end
+
+local function isSquareAttacked(position, target, byWhite)
+    local targetFile, targetRank = coordinates(target)
+    if not targetFile then
+        return false
+    end
+
+    local pawnRank = targetRank + (byWhite and -1 or 1)
+    for fileDelta = -1, 1, 2 do
+        local pawnFile = targetFile + fileDelta
+        local pawnSquare = square(pawnFile, pawnRank)
+        if pawnSquare then
+            local piece = position.board[pawnSquare]
+            if piece == (byWhite and "P" or "p") then
+                return true
+            end
+        end
+    end
+
+    for _, step in ipairs(KNIGHT_STEPS) do
+        local attacker = square(targetFile + step[1], targetRank + step[2])
+        if attacker then
+            local piece = position.board[attacker]
+            if piece == (byWhite and "N" or "n") then
+                return true
+            end
+        end
+    end
+
+    for _, step in ipairs(KING_STEPS) do
+        local attacker = square(targetFile + step[1], targetRank + step[2])
+        if attacker then
+            local piece = position.board[attacker]
+            if piece == (byWhite and "K" or "k") then
+                return true
+            end
+        end
+    end
+
+    local function rayAttacked(directions, firstType, secondType)
+        for _, direction in ipairs(directions) do
+            local file = targetFile + direction[1]
+            local rank = targetRank + direction[2]
+            while file >= 0 and file <= 7 and rank >= 0 and rank <= 7 do
+                local index = square(file, rank)
+                local piece = position.board[index]
+                if piece ~= "" then
+                    if pieceColor(piece) == byWhite then
+                        local kind = pieceType(piece)
+                        if kind == firstType or kind == secondType then
+                            return true
+                        end
+                    end
+                    break
+                end
+                file = file + direction[1]
+                rank = rank + direction[2]
+            end
+        end
+        return false
+    end
+
+    if rayAttacked(BISHOP_DIRECTIONS, "b", "q") then
+        return true
+    end
+    if rayAttacked(ROOK_DIRECTIONS, "r", "q") then
+        return true
+    end
+    return false
+end
+
+local function isInCheck(position, white)
+    local king = findKing(position, white)
+    if not king then
+        return true
+    end
+    return isSquareAttacked(position, king, opposite(white))
+end
+
+local function removeCastlingRight(position, right)
+    if position.castling:find(right, 1, true) then
+        position.castling = position.castling:gsub(right, "")
+    end
+end
+
+local function applyMove(position, move)
+    local nextPosition = clonePosition(position)
+    local board = nextPosition.board
+    local movingPiece = board[move.from]
+    local capturedPiece = board[move.to]
+    local movingType = pieceType(movingPiece)
+
+    board[move.from] = ""
+    board[move.to] = movingPiece
+
+    if move.enPassant then
+        local capturedSquare = move.to + (position.whiteToMove and -8 or 8)
+        capturedPiece = board[capturedSquare]
+        board[capturedSquare] = ""
+    end
+
+    if move.promotion then
+        local promoted = move.promotion
+        board[move.to] = position.whiteToMove and promoted:upper() or promoted:lower()
+    end
+
+    if move.castle then
+        if move.to == square(6, 0) then
+            board[square(5, 0)] = board[square(7, 0)]
+            board[square(7, 0)] = ""
+        elseif move.to == square(2, 0) then
+            board[square(3, 0)] = board[square(0, 0)]
+            board[square(0, 0)] = ""
+        elseif move.to == square(6, 7) then
+            board[square(5, 7)] = board[square(7, 7)]
+            board[square(7, 7)] = ""
+        elseif move.to == square(2, 7) then
+            board[square(3, 7)] = board[square(0, 7)]
+            board[square(0, 7)] = ""
+        end
+    end
+
+    if movingPiece == "K" then
+        removeCastlingRight(nextPosition, "K")
+        removeCastlingRight(nextPosition, "Q")
+    elseif movingPiece == "k" then
+        removeCastlingRight(nextPosition, "k")
+        removeCastlingRight(nextPosition, "q")
+    end
+
+    if move.from == square(0, 0) or move.to == square(0, 0) then
+        removeCastlingRight(nextPosition, "Q")
+    end
+    if move.from == square(7, 0) or move.to == square(7, 0) then
+        removeCastlingRight(nextPosition, "K")
+    end
+    if move.from == square(0, 7) or move.to == square(0, 7) then
+        removeCastlingRight(nextPosition, "q")
+    end
+    if move.from == square(7, 7) or move.to == square(7, 7) then
+        removeCastlingRight(nextPosition, "k")
+    end
+
+    nextPosition.enPassant = nil
+    if movingType == "p" and math.abs(move.to - move.from) == 16 then
+        nextPosition.enPassant = (move.from + move.to) / 2
+    end
+
+    if movingType == "p" or capturedPiece ~= "" then
+        nextPosition.halfmove = 0
+    else
+        nextPosition.halfmove = nextPosition.halfmove + 1
+    end
+
+    if not position.whiteToMove then
+        nextPosition.fullmove = nextPosition.fullmove + 1
+    end
+    nextPosition.whiteToMove = not position.whiteToMove
+
+    return nextPosition
+end
+
+local function addMove(moves, from, to, promotion, flags)
+    local move = { from = from, to = to }
+    if promotion then
+        move.promotion = promotion
+    end
+    if flags then
+        for key, value in pairs(flags) do
+            move[key] = value
+        end
+    end
+    moves[#moves + 1] = move
+end
+
+local function addPawnMove(moves, from, to, promotes, flags)
+    if promotes then
+        for _, promotion in ipairs(PROMOTION_ORDER) do
+            addMove(moves, from, to, promotion, flags)
+        end
+    else
+        addMove(moves, from, to, nil, flags)
+    end
+end
+
+local function generatePseudoMoves(position)
+    local moves = {}
+    local white = position.whiteToMove
+    local board = position.board
+
+    for from = 1, 64 do
+        local piece = board[from]
+        if piece ~= "" and pieceColor(piece) == white then
+            local kind = pieceType(piece)
+            local file, rank = coordinates(from)
+
+            if kind == "p" then
+                local direction = white and 1 or -1
+                local startRank = white and 1 or 6
+                local promotionRank = white and 7 or 0
+                local nextRank = rank + direction
+                local forward = square(file, nextRank)
+                if forward and board[forward] == "" then
+                    addPawnMove(moves, from, forward, nextRank == promotionRank)
+                    local doubleRank = rank + direction * 2
+                    local doubleSquare = square(file, doubleRank)
+                    if rank == startRank and doubleSquare and board[doubleSquare] == "" then
+                        addMove(moves, from, doubleSquare)
+                    end
+                end
+
+                for fileDelta = -1, 1, 2 do
+                    local target = square(file + fileDelta, nextRank)
+                    if target then
+                        local targetPiece = board[target]
+                        if targetPiece ~= "" and pieceColor(targetPiece) ~= white and pieceType(targetPiece) ~= "k" then
+                            addPawnMove(moves, from, target, nextRank == promotionRank)
+                        elseif position.enPassant == target then
+                            addMove(moves, from, target, nil, { enPassant = true })
+                        end
+                    end
+                end
+
+            elseif kind == "n" then
+                for _, step in ipairs(KNIGHT_STEPS) do
+                    local target = square(file + step[1], rank + step[2])
+                    if target then
+                        local targetPiece = board[target]
+                        if targetPiece == "" or (pieceColor(targetPiece) ~= white and pieceType(targetPiece) ~= "k") then
+                            addMove(moves, from, target)
+                        end
+                    end
+                end
+
+            elseif kind == "b" or kind == "r" or kind == "q" then
+                local directions = kind == "b" and BISHOP_DIRECTIONS
+                    or kind == "r" and ROOK_DIRECTIONS or QUEEN_DIRECTIONS
+                for _, direction in ipairs(directions) do
+                    local targetFile = file + direction[1]
+                    local targetRank = rank + direction[2]
+                    while targetFile >= 0 and targetFile <= 7 and targetRank >= 0 and targetRank <= 7 do
+                        local target = square(targetFile, targetRank)
+                        local targetPiece = board[target]
+                        if targetPiece == "" then
+                            addMove(moves, from, target)
+                        else
+                            if pieceColor(targetPiece) ~= white and pieceType(targetPiece) ~= "k" then
+                                addMove(moves, from, target)
+                            end
+                            break
+                        end
+                        targetFile = targetFile + direction[1]
+                        targetRank = targetRank + direction[2]
+                    end
+                end
+
+            elseif kind == "k" then
+                for _, step in ipairs(KING_STEPS) do
+                    local target = square(file + step[1], rank + step[2])
+                    if target then
+                        local targetPiece = board[target]
+                        if targetPiece == "" or (pieceColor(targetPiece) ~= white and pieceType(targetPiece) ~= "k") then
+                            addMove(moves, from, target)
+                        end
+                    end
+                end
+
+                if white and from == square(4, 0) and not isInCheck(position, true) then
+                    if position.castling:find("K", 1, true)
+                        and board[square(5, 0)] == "" and board[square(6, 0)] == ""
+                        and board[square(7, 0)] == "R"
+                        and not isSquareAttacked(position, square(5, 0), false)
+                        and not isSquareAttacked(position, square(6, 0), false) then
+                        addMove(moves, from, square(6, 0), nil, { castle = true })
+                    end
+                    if position.castling:find("Q", 1, true)
+                        and board[square(1, 0)] == "" and board[square(2, 0)] == ""
+                        and board[square(3, 0)] == "" and board[square(0, 0)] == "R"
+                        and not isSquareAttacked(position, square(3, 0), false)
+                        and not isSquareAttacked(position, square(2, 0), false) then
+                        addMove(moves, from, square(2, 0), nil, { castle = true })
+                    end
+                elseif not white and from == square(4, 7) and not isInCheck(position, false) then
+                    if position.castling:find("k", 1, true)
+                        and board[square(5, 7)] == "" and board[square(6, 7)] == ""
+                        and board[square(7, 7)] == "r"
+                        and not isSquareAttacked(position, square(5, 7), true)
+                        and not isSquareAttacked(position, square(6, 7), true) then
+                        addMove(moves, from, square(6, 7), nil, { castle = true })
+                    end
+                    if position.castling:find("q", 1, true)
+                        and board[square(1, 7)] == "" and board[square(2, 7)] == ""
+                        and board[square(3, 7)] == "" and board[square(0, 7)] == "r"
+                        and not isSquareAttacked(position, square(3, 7), true)
+                        and not isSquareAttacked(position, square(2, 7), true) then
+                        addMove(moves, from, square(2, 7), nil, { castle = true })
+                    end
+                end
+            end
+        end
+    end
+
+    return moves
+end
+
+local function generateLegalMoves(position)
+    local legal = {}
+    local pseudo = generatePseudoMoves(position)
+    local movingSide = position.whiteToMove
+    for _, move in ipairs(pseudo) do
+        local child = applyMove(position, move)
+        if not isInCheck(child, movingSide) then
+            legal[#legal + 1] = move
+        end
+    end
+    return legal
+end
+
+local function moveToUci(move)
+    return squareName(move.from) .. squareName(move.to)
+        .. (move.promotion and move.promotion:lower() or "")
+end
+
+local function moveFromUci(position, uci)
+    if type(uci) ~= "string" or #uci < 4 or #uci > 5 then
+        return nil
+    end
+    local from = parseSquare(uci:sub(1, 2))
+    local to = parseSquare(uci:sub(3, 4))
+    if not from or not to then
+        return nil
+    end
+    local promotion = #uci == 5 and uci:sub(5, 5):lower() or nil
+    for _, move in ipairs(generateLegalMoves(position)) do
+        if move.from == from and move.to == to
+            and (move.promotion or nil) == promotion then
+            return move
+        end
+    end
+    return nil
+end
+
+local function insufficientMaterial(position)
+    local nonKings = {}
+    local bishopsOnColors = {}
+    for index = 1, 64 do
+        local piece = position.board[index]
+        if piece ~= "" and pieceType(piece) ~= "k" then
+            nonKings[#nonKings + 1] = { piece = piece, square = index }
+            if pieceType(piece) == "b" then
+                local file, rank = coordinates(index)
+                local color = (file + rank) % 2
+                bishopsOnColors[color] = true
+            end
+        end
+    end
+    if #nonKings == 0 then
+        return true
+    end
+    if #nonKings == 1 then
+        local kind = pieceType(nonKings[1].piece)
+        return kind == "b" or kind == "n"
+    end
+    if #nonKings == 2 and nonKings[1].piece:lower() == "b" and nonKings[2].piece:lower() == "b" then
+        local firstFile, firstRank = coordinates(nonKings[1].square)
+        local secondFile, secondRank = coordinates(nonKings[2].square)
+        return (firstFile + firstRank) % 2 == (secondFile + secondRank) % 2
+    end
+    return false
+end
+
+local function isEndgame(position)
+    local heavyMaterial = 0
+    for index = 1, 64 do
+        local kind = pieceType(position.board[index])
+        if kind == "q" then
+            heavyMaterial = heavyMaterial + 1
+        elseif kind == "r" then
+            heavyMaterial = heavyMaterial + 1
+        end
+    end
+    return heavyMaterial <= 2
+end
+
+local function evaluateWhitePerspective(position)
+    local score = 0
+    local whiteBishops = 0
+    local blackBishops = 0
+    local whitePawnsByFile = {}
+    local blackPawnsByFile = {}
+    local whitePawnSquares = {}
+    local blackPawnSquares = {}
+    local endgame = isEndgame(position)
+
+    for file = 0, 7 do
+        whitePawnsByFile[file] = 0
+        blackPawnsByFile[file] = 0
+    end
+
+    for index = 1, 64 do
+        local piece = position.board[index]
+        if piece ~= "" then
+            local white = pieceColor(piece)
+            local kind = pieceType(piece)
+            local file, rank = coordinates(index)
+            local sign = white and 1 or -1
+            local material = PIECE_VALUES[kind] or 0
+            score = score + sign * material
+
+            local centerDistance = math.abs(file * 2 - 7) + math.abs(rank * 2 - 7)
+            local centerBonus = 14 - centerDistance
+
+            if kind == "p" then
+                local advance = white and rank or (7 - rank)
+                score = score + sign * (advance * 7 + centerBonus * 1.2)
+                if white then
+                    whitePawnsByFile[file] = whitePawnsByFile[file] + 1
+                    whitePawnSquares[#whitePawnSquares + 1] = { file = file, rank = rank }
+                else
+                    blackPawnsByFile[file] = blackPawnsByFile[file] + 1
+                    blackPawnSquares[#blackPawnSquares + 1] = { file = file, rank = rank }
+                end
+            elseif kind == "n" then
+                score = score + sign * centerBonus * 5
+            elseif kind == "b" then
+                score = score + sign * centerBonus * 3
+                if white then whiteBishops = whiteBishops + 1 else blackBishops = blackBishops + 1 end
+            elseif kind == "r" then
+                score = score + sign * centerBonus * 1.4
+            elseif kind == "q" then
+                score = score + sign * centerBonus * 1.2
+            elseif kind == "k" then
+                if endgame then
+                    score = score + sign * centerBonus * 5
+                else
+                    local homeRank = white and 0 or 7
+                    local distanceHome = math.abs(rank - homeRank)
+                    score = score - sign * distanceHome * 5
+                end
+            end
+        end
+    end
+
+    if whiteBishops >= 2 then score = score + 28 end
+    if blackBishops >= 2 then score = score - 28 end
+
+    for file = 0, 7 do
+        if whitePawnsByFile[file] > 1 then
+            score = score - (whitePawnsByFile[file] - 1) * 13
+        end
+        if blackPawnsByFile[file] > 1 then
+            score = score + (blackPawnsByFile[file] - 1) * 13
+        end
+    end
+
+    local function applyPawnStructure(pawns, ownFiles, enemyPawns, sign)
+        for _, pawn in ipairs(pawns) do
+            local isolated = (pawn.file == 0 or ownFiles[pawn.file - 1] == 0)
+                and (pawn.file == 7 or ownFiles[pawn.file + 1] == 0)
+            if isolated then
+                score = score - sign * 12
+            end
+
+            local passed = true
+            for _, enemy in ipairs(enemyPawns) do
+                if math.abs(enemy.file - pawn.file) <= 1 then
+                    if (sign == 1 and enemy.rank > pawn.rank)
+                        or (sign == -1 and enemy.rank < pawn.rank) then
+                        passed = false
+                        break
+                    end
+                end
+            end
+            if passed then
+                local progress = sign == 1 and pawn.rank or (7 - pawn.rank)
+                score = score + sign * (12 + progress * 9)
+            end
+        end
+    end
+
+    applyPawnStructure(whitePawnSquares, whitePawnsByFile, blackPawnSquares, 1)
+    applyPawnStructure(blackPawnSquares, blackPawnsByFile, whitePawnSquares, -1)
+
+    local whiteKing = findKing(position, true)
+    local blackKing = findKing(position, false)
+    if whiteKing and not endgame then
+        local file, rank = coordinates(whiteKing)
+        local shield = 0
+        for df = -1, 1 do
+            local pawnSquare = square(file + df, rank + 1)
+            if pawnSquare and position.board[pawnSquare] == "P" then shield = shield + 1 end
+        end
+        score = score + shield * 9
+    end
+    if blackKing and not endgame then
+        local file, rank = coordinates(blackKing)
+        local shield = 0
+        for df = -1, 1 do
+            local pawnSquare = square(file + df, rank - 1)
+            if pawnSquare and position.board[pawnSquare] == "p" then shield = shield + 1 end
+        end
+        score = score - shield * 9
+    end
+
+    return score
+end
+
+local function staticEvaluation(position)
+    local whiteScore = evaluateWhitePerspective(position)
+    return position.whiteToMove and whiteScore or -whiteScore
+end
+
+local function capturedValue(position, move)
+    local captured = position.board[move.to]
+    if move.enPassant then
+        captured = position.whiteToMove and "p" or "P"
+    end
+    return PIECE_VALUES[pieceType(captured)] or 0
+end
+
+local function moveOrderScore(position, move, ttMove, ply, searchState)
+    local uci = moveToUci(move)
+    if ttMove and uci == ttMove then
+        return 2000000
+    end
+
+    local movingPiece = position.board[move.from]
+    local movingValue = PIECE_VALUES[pieceType(movingPiece)] or 0
+    local victimValue = capturedValue(position, move)
+    if victimValue > 0 then
+        return 1000000 + victimValue * 16 - movingValue
+    end
+    if move.promotion then
+        return 900000 + (PIECE_VALUES[move.promotion] or 0)
+    end
+
+    local killers = searchState.killers[ply]
+    if killers then
+        if killers[1] == uci then return 800000 end
+        if killers[2] == uci then return 700000 end
+    end
+
+    local sideIndex = position.whiteToMove and 1 or 2
+    local fromHistory = searchState.history[sideIndex][move.from]
+    local toHistory = fromHistory and fromHistory[move.to] or 0
+    return toHistory or 0
+end
+
+local function sortMoves(position, moves, ttMove, ply, searchState)
+    local scored = {}
+    for _, move in ipairs(moves) do
+        scored[#scored + 1] = {
+            move = move,
+            score = moveOrderScore(position, move, ttMove, ply, searchState),
+        }
+    end
+    table.sort(scored, function(left, right)
+        return left.score > right.score
+    end)
+    local sorted = {}
+    for _, item in ipairs(scored) do
+        sorted[#sorted + 1] = item.move
+    end
+    return sorted
+end
+
+local function createSearchState(deadline, cancelled)
+    return {
+        deadline = deadline,
+        cancelled = cancelled,
+        nodes = 0,
+        qnodes = 0,
+        stopped = false,
+        table = {},
+        tableHits = 0,
+        killers = {},
+        history = { {}, {} },
+        path = {},
+        pv = {},
+        completedDepth = 0,
+    }
+end
+
+local function shouldStop(searchState)
+    if searchState.stopped then
+        return true
+    end
+    if searchState.cancelled and searchState.cancelled() then
+        searchState.stopped = true
+        return true
+    end
+    if os.clock() >= searchState.deadline then
+        searchState.stopped = true
+        return true
+    end
+    local total = searchState.nodes + searchState.qnodes
+    if total > 0 and total % CONFIG.SearchYieldNodes == 0 then
+        task.wait()
+        if searchState.cancelled and searchState.cancelled() then
+            searchState.stopped = true
+            return true
+        end
+        if os.clock() >= searchState.deadline then
+            searchState.stopped = true
+            return true
+        end
+    end
+    return false
+end
+
+local function normalizeMateForStore(score, ply)
+    if score > MATE_SCORE - MAX_PLY then
+        return score + ply
+    elseif score < -MATE_SCORE + MAX_PLY then
+        return score - ply
+    end
+    return score
+end
+
+local function normalizeMateFromStore(score, ply)
+    if score > MATE_SCORE - MAX_PLY then
+        return score - ply
+    elseif score < -MATE_SCORE + MAX_PLY then
+        return score + ply
+    end
+    return score
+end
+
+local function quiescence(position, alpha, beta, ply, searchState, qDepth)
+    searchState.qnodes = searchState.qnodes + 1
+    if shouldStop(searchState) then
+        return staticEvaluation(position)
+    end
+    if ply >= MAX_PLY then
+        return staticEvaluation(position)
+    end
+
+    local inCheck = isInCheck(position, position.whiteToMove)
+    local standPat = staticEvaluation(position)
+
+    if not inCheck then
+        if standPat >= beta then
+            return beta
+        end
+        if standPat > alpha then
+            alpha = standPat
+        end
+    elseif qDepth <= 0 then
+        return standPat
+    end
+
+    local moves = generateLegalMoves(position)
+    if #moves == 0 then
+        if inCheck then
+            return -MATE_SCORE + ply
+        end
+        return 0
+    end
+
+    local tactical = {}
+    if inCheck then
+        tactical = moves
+    else
+        for _, move in ipairs(moves) do
+            if position.board[move.to] ~= "" or move.enPassant or move.promotion then
+                tactical[#tactical + 1] = move
+            end
+        end
+    end
+
+    if #tactical == 0 then
+        return alpha
+    end
+
+    tactical = sortMoves(position, tactical, nil, ply, searchState)
+    for _, move in ipairs(tactical) do
+        local child = applyMove(position, move)
+        local score = -quiescence(child, -beta, -alpha, ply + 1, searchState, qDepth - 1)
+        if searchState.stopped then
+            return alpha
+        end
+        if score >= beta then
+            return beta
+        end
+        if score > alpha then
+            alpha = score
+        end
+    end
+    return alpha
+end
+
+local function negamax(position, depth, alpha, beta, ply, searchState)
+    searchState.nodes = searchState.nodes + 1
+    if shouldStop(searchState) then
+        return staticEvaluation(position)
+    end
+    if ply >= MAX_PLY then
+        return staticEvaluation(position)
+    end
+
+    if position.halfmove >= 100 or insufficientMaterial(position) then
+        return 0
+    end
+
+    local key = positionKey(position)
+    local repetitionCount = searchState.path[key] or 0
+    if repetitionCount >= 2 then
+        return 0
+    end
+
+    local originalAlpha = alpha
+    local entry = searchState.table[key]
+    local ttMove = entry and entry.best or nil
+    if entry and entry.depth >= depth then
+        searchState.tableHits = searchState.tableHits + 1
+        local ttScore = normalizeMateFromStore(entry.score, ply)
+        if entry.bound == "exact" then
+            return ttScore
+        elseif entry.bound == "lower" and ttScore >= beta then
+            return ttScore
+        elseif entry.bound == "upper" and ttScore <= alpha then
+            return ttScore
+        end
+    end
+
+    if depth <= 0 then
+        return quiescence(position, alpha, beta, ply, searchState, 8)
+    end
+
+    local moves = generateLegalMoves(position)
+    if #moves == 0 then
+        if isInCheck(position, position.whiteToMove) then
+            return -MATE_SCORE + ply
+        end
+        return 0
+    end
+
+    moves = sortMoves(position, moves, ttMove, ply, searchState)
+    searchState.path[key] = repetitionCount + 1
+
+    local bestScore = -INF
+    local bestMove = nil
+    for _, move in ipairs(moves) do
+        local child = applyMove(position, move)
+        local score = -negamax(child, depth - 1, -beta, -alpha, ply + 1, searchState)
+        if searchState.stopped then
+            break
+        end
+        if score > bestScore then
+            bestScore = score
+            bestMove = move
+        end
+        if score > alpha then
+            alpha = score
+        end
+        if alpha >= beta then
+            if capturedValue(position, move) == 0 and not move.promotion then
+                local uci = moveToUci(move)
+                local killers = searchState.killers[ply] or {}
+                if killers[1] ~= uci then
+                    killers[2] = killers[1]
+                    killers[1] = uci
+                    searchState.killers[ply] = killers
+                end
+                local sideIndex = position.whiteToMove and 1 or 2
+                local fromHistory = searchState.history[sideIndex][move.from] or {}
+                fromHistory[move.to] = (fromHistory[move.to] or 0) + depth * depth
+                searchState.history[sideIndex][move.from] = fromHistory
+            end
+            break
+        end
+    end
+
+    searchState.path[key] = repetitionCount
+    if searchState.path[key] == 0 then
+        searchState.path[key] = nil
+    end
+
+    if not searchState.stopped and bestMove then
+        local bound = "exact"
+        if bestScore <= originalAlpha then
+            bound = "upper"
+        elseif bestScore >= beta then
+            bound = "lower"
+        end
+        searchState.table[key] = {
+            depth = depth,
+            score = normalizeMateForStore(bestScore, ply),
+            bound = bound,
+            best = moveToUci(bestMove),
+        }
+    end
+
+    return bestScore
+end
+
+local function rootSearch(position, depth, searchState, multiPv)
+    local rootKey = positionKey(position)
+    local entry = searchState.table[rootKey]
+    local moves = generateLegalMoves(position)
+    if #moves == 0 then
+        return {}, isInCheck(position, position.whiteToMove) and -MATE_SCORE or 0
+    end
+
+    moves = sortMoves(position, moves, entry and entry.best or nil, 0, searchState)
+    local results = {}
+    local alpha = -INF
+    local beta = INF
+    searchState.path[rootKey] = (searchState.path[rootKey] or 0) + 1
+
+    for _, move in ipairs(moves) do
+        local child = applyMove(position, move)
+        local score = -negamax(child, depth - 1, -beta, -alpha, 1, searchState)
+        if searchState.stopped then
+            break
+        end
+        results[#results + 1] = {
+            move = move,
+            uci = moveToUci(move),
+            score = score,
+        }
+        if score > alpha then
+            alpha = score
+        end
+    end
+
+    searchState.path[rootKey] = searchState.path[rootKey] - 1
+    if searchState.path[rootKey] <= 0 then
+        searchState.path[rootKey] = nil
+    end
+
+    table.sort(results, function(left, right)
+        return left.score > right.score
+    end)
+    while #results > math.max(1, multiPv or 1) do
+        table.remove(results)
+    end
+    return results, results[1] and results[1].score or 0
+end
+
+local function scoreToText(score)
+    if score >= MATE_SCORE - MAX_PLY then
+        local distance = MATE_SCORE - score
+        return "+M" .. tostring(math.max(1, math.ceil(distance / 2)))
+    elseif score <= -MATE_SCORE + MAX_PLY then
+        local distance = MATE_SCORE + score
+        return "-M" .. tostring(math.max(1, math.ceil(distance / 2)))
+    end
+    return string.format("%+.2f", score / 100)
+end
+
+local function extractPrincipalVariation(position, searchState, maximumLength)
+    local pv = {}
+    local current = clonePosition(position)
+    local seen = {}
+    for _ = 1, maximumLength do
+        local key = positionKey(current)
+        if seen[key] then
+            break
+        end
+        seen[key] = true
+        local entry = searchState.table[key]
+        if not entry or not entry.best then
+            break
+        end
+        local move = moveFromUci(current, entry.best)
+        if not move then
+            break
+        end
+        pv[#pv + 1] = entry.best
+        current = applyMove(current, move)
+    end
+    return pv
+end
+
+local function analyzeBuiltIn(position, options)
+    options = options or {}
+    local depthLimit = clamp(tonumber(options.depth) or 4, 1, 10)
+    local timeLimit = clamp(tonumber(options.seconds) or 1, 0.05, 12)
+    local cancelled = options.cancelled
+    local multiPv = clamp(tonumber(options.multiPv) or CONFIG.MultiPV, 1, 5)
+    local deadline = os.clock() + timeLimit
+    local searchState = createSearchState(deadline, cancelled)
+    local bestResults = {}
+    local lastCompletedScore = staticEvaluation(position)
+
+    for depth = 1, depthLimit do
+        if shouldStop(searchState) then
+            break
+        end
+        local results, score = rootSearch(position, depth, searchState, multiPv)
+        if searchState.stopped then
+            break
+        end
+        if #results > 0 then
+            bestResults = results
+            lastCompletedScore = score
+            searchState.completedDepth = depth
+        else
+            break
+        end
+    end
+
+    local best = bestResults[1]
+    local pv = best and extractPrincipalVariation(position, searchState, math.min(12, depthLimit + 2)) or {}
+    local topMoves = {}
+    for index, item in ipairs(bestResults) do
+        topMoves[index] = {
+            uci = item.uci,
+            score = item.score,
+            text = scoreToText(item.score),
+        }
+    end
+
+    return {
+        best = best and best.uci or nil,
+        score = best and best.score or lastCompletedScore,
+        scoreText = scoreToText(best and best.score or lastCompletedScore),
+        depth = searchState.completedDepth,
+        nodes = searchState.nodes,
+        qnodes = searchState.qnodes,
+        tableHits = searchState.tableHits,
+        time = math.max(0, os.clock() - (deadline - timeLimit)),
+        pv = pv,
+        topMoves = topMoves,
+        stopped = searchState.stopped,
+        source = "Built-in Luau engine",
+    }
+end
+
+local function tryLoadVortexBot()
+    if not CONFIG.UseExternalVortexBot then
+        return nil
+    end
+    local chessFolder = ReplicatedStorage:FindFirstChild("Chess")
+    if not chessFolder then
+        return nil
+    end
+    local module = chessFolder:FindFirstChild("VortexBot")
+    if not module or not module:IsA("ModuleScript") then
+        return nil
+    end
+    local ok, result = pcall(require, module)
+    if ok and type(result) == "table" then
+        return result
+    end
+    warn("[RoChess] VortexBot could not be loaded; built-in engine will be used.")
+    return nil
+end
+
+local VortexBot = tryLoadVortexBot()
+
+local function analyzeWithAdapter(position, options)
+    local cancelled = options and options.cancelled
+    if VortexBot and type(VortexBot.analyse) == "function" then
+        local ok, result = pcall(function()
+            return VortexBot.analyse(
+                positionToFen(position),
+                {},
+                options.seconds,
+                options.depth,
+                { cancelled = cancelled }
+            )
+        end)
+        if ok and type(result) == "table" and type(result.best) == "string" then
+            local legalMove = moveFromUci(position, result.best:lower())
+            if legalMove then
+                local score = tonumber(result.score) or 0
+                return {
+                    best = moveToUci(legalMove),
+                    score = score,
+                    scoreText = scoreToText(score),
+                    depth = tonumber(result.depth) or options.depth,
+                    nodes = tonumber(result.nodes) or 0,
+                    qnodes = 0,
+                    tableHits = 0,
+                    time = options.seconds,
+                    pv = { moveToUci(legalMove) },
+                    topMoves = { { uci = moveToUci(legalMove), score = score, text = scoreToText(score) } },
+                    stopped = false,
+                    source = "VortexBot adapter",
+                }
+            end
+        end
+    end
+    return analyzeBuiltIn(position, options)
+end
+
+local function perft(position, depth)
+    if depth <= 0 then
+        return 1
+    end
+    local nodes = 0
+    for _, move in ipairs(generateLegalMoves(position)) do
+        nodes = nodes + perft(applyMove(position, move), depth - 1)
+    end
+    return nodes
+end
+
+local function containsUci(position, wanted)
+    for _, move in ipairs(generateLegalMoves(position)) do
+        if moveToUci(move) == wanted then
+            return true
+        end
+    end
+    return false
+end
+
+local function runSelfTests()
+    local checks = {}
+    local startPosition, startError = fenToPosition(START_FEN)
+    if not startPosition then
+        return false, "initial FEN rejected: " .. tostring(startError)
+    end
+    checks[#checks + 1] = "FEN parse"
+
+    if positionToFen(startPosition) ~= START_FEN then
+        return false, "initial FEN round-trip failed"
+    end
+    checks[#checks + 1] = "FEN round-trip"
+
+    if #generateLegalMoves(startPosition) ~= 20 then
+        return false, "initial legal move count should be 20"
+    end
+    if perft(startPosition, 2) ~= 400 then
+        return false, "initial perft(2) should be 400"
+    end
+    checks[#checks + 1] = "opening move generation"
+
+    local castlePosition = fenToPosition("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
+    if not castlePosition or not containsUci(castlePosition, "e1g1") or not containsUci(castlePosition, "e1c1") then
+        return false, "castling generation failed"
+    end
+    checks[#checks + 1] = "castling"
+
+    local epPosition = fenToPosition("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
+    if not epPosition or not containsUci(epPosition, "e5d6") then
+        return false, "en-passant generation failed"
+    end
+    checks[#checks + 1] = "en-passant"
+
+    local promotionPosition = fenToPosition("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+    if not promotionPosition then
+        return false, "promotion FEN rejected"
+    end
+    local promotions = 0
+    for _, move in ipairs(generateLegalMoves(promotionPosition)) do
+        if move.from == parseSquare("a7") and move.to == parseSquare("a8") and move.promotion then
+            promotions = promotions + 1
+        end
+    end
+    if promotions ~= 4 then
+        return false, "promotion should produce four choices"
+    end
+    checks[#checks + 1] = "promotion choices"
+
+    return true, table.concat(checks, ", ")
+end
+
+local SELF_TEST_OK, SELF_TEST_MESSAGE = true, "disabled"
+if CONFIG.RunSelfTests then
+    SELF_TEST_OK, SELF_TEST_MESSAGE = runSelfTests()
+    if not SELF_TEST_OK then
+        warn("[RoChess] Built-in self-test failed: " .. tostring(SELF_TEST_MESSAGE))
+    else
+        print("[RoChess] Self-tests passed: " .. SELF_TEST_MESSAGE)
+    end
+end
+
+local function gameStatus(position)
+    local moves = generateLegalMoves(position)
+    if #moves == 0 then
+        if isInCheck(position, position.whiteToMove) then
+            return position.whiteToMove and "CHECKMATE — BLACK WINS" or "CHECKMATE — WHITE WINS", "mate"
+        end
+        return "STALEMATE", "draw"
+    end
+    if position.halfmove >= 100 then
+        return "DRAW — 50-MOVE RULE", "draw"
+    end
+    if insufficientMaterial(position) then
+        return "DRAW — INSUFFICIENT MATERIAL", "draw"
+    end
+    if isInCheck(position, position.whiteToMove) then
+        return position.whiteToMove and "WHITE IN CHECK" or "BLACK IN CHECK", "check"
+    end
+    return position.whiteToMove and "WHITE TO MOVE" or "BLACK TO MOVE", "normal"
+end
+
+local previousGui = PlayerGui:FindFirstChild(GUI_NAME)
+if previousGui then
+    previousGui:Destroy()
+end
+
+local State = {
+    alive = true,
+    token = 0,
+    depthIndex = 3,
+    minimized = false,
+    dragging = false,
+    thinking = false,
+    autoPlay = false,
+    autoSideIndex = 3,
+    selectedSquare = nil,
+    legalTargets = {},
+    bestMove = nil,
+    bestResults = {},
+    lastAnalysis = nil,
+    moveHistory = {},
+    positionHistory = {},
+    currentPosition = assert(fenToPosition(START_FEN)),
+    autoLoopToken = 0,
+    boardFlipped = false,
+}
+
+local function create(className, properties, parent)
+    local object = Instance.new(className)
+    for key, value in pairs(properties or {}) do
+        object[key] = value
+    end
+    object.Parent = parent
+    return object
+end
+
+local function addCorner(parent, radius)
+    create("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local function addStroke(parent, color, thickness)
+    create("UIStroke", {
+        Color = color or Color3.fromRGB(65, 73, 87),
+        Thickness = thickness or 1,
+        Transparency = 0.15,
+    }, parent)
+end
+
+local function makeLabel(parent, text, position, size, textSize, color, align)
+    return create("TextLabel", {
+        Text = text,
+        Font = Enum.Font.GothamBold,
+        TextSize = textSize or 13,
+        TextColor3 = color or COLORS.Text,
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        BackgroundTransparency = 1,
+        Position = position,
+        Size = size,
+        BorderSizePixel = 0,
+    }, parent)
+end
+
+local function makeButton(parent, text, position, size, color, textSize)
+    local button = create("TextButton", {
+        Text = text,
+        Font = Enum.Font.GothamBold,
+        TextSize = textSize or 12,
+        TextColor3 = COLORS.Text,
+        BackgroundColor3 = color or COLORS.PanelAlt,
+        BorderSizePixel = 0,
+        Position = position,
+        Size = size,
+        AutoButtonColor = true,
+        TextWrapped = true,
+    }, parent)
+    addCorner(button, 9)
+    return button
+end
+
+local gui = create("ScreenGui", {
+    Name = GUI_NAME,
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 99999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, PlayerGui)
+
+local main = create("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(CONFIG.WindowWidth, CONFIG.WindowHeight),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    BackgroundColor3 = COLORS.Background,
+    BorderSizePixel = 0,
+    Active = true,
+    ClipsDescendants = true,
+}, gui)
+addCorner(main, 15)
+addStroke(main, Color3.fromRGB(76, 86, 102), 1.2)
+
+local uiScale = create("UIScale", { Scale = 1 }, main)
+local function updateScale()
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return
+    end
+    local viewport = camera.ViewportSize
+    uiScale.Scale = clamp(
+        math.min(viewport.X / CONFIG.WindowWidth, viewport.Y / CONFIG.WindowHeight),
+        CONFIG.MinimumScale,
+        CONFIG.MaximumScale
+    )
+end
+updateScale()
+if workspace.CurrentCamera then
+    workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+end
+
+local header = create("Frame", {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 43),
+    BackgroundColor3 = COLORS.Header,
+    BorderSizePixel = 0,
+    Active = true,
+}, main)
+makeLabel(header, "♟  RoChess Mobile 3.0", UDim2.fromOffset(13, 0), UDim2.new(1, -112, 1, 0), 15, COLORS.Text)
+local minimizeButton = makeButton(header, "—", UDim2.new(1, -92, 0, 5), UDim2.fromOffset(38, 33), COLORS.PanelAlt, 16)
+local closeButton = makeButton(header, "×", UDim2.new(1, -47, 0, 5), UDim2.fromOffset(38, 33), COLORS.Red, 18)
+
+local scroll = create("ScrollingFrame", {
+    Name = "Content",
+    Position = UDim2.fromOffset(8, 49),
+    Size = UDim2.new(1, -16, 1, -57),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = COLORS.Muted,
+    CanvasSize = UDim2.fromOffset(0, 940),
+}, main)
+
+makeLabel(scroll, "POSITION FEN", UDim2.fromOffset(3, 0), UDim2.new(1, -6, 0, 19), 10, COLORS.Muted)
+local fenBox = create("TextBox", {
+    Name = "FenInput",
+    Position = UDim2.fromOffset(0, 21),
+    Size = UDim2.new(1, 0, 0, 62),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 0,
+    Text = START_FEN,
+    PlaceholderText = "Paste a six-field FEN position",
+    PlaceholderColor3 = COLORS.Muted,
+    TextColor3 = COLORS.Text,
+    TextSize = 11,
+    Font = Enum.Font.Code,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    ClearTextOnFocus = false,
+    MultiLine = true,
+}, scroll)
+addCorner(fenBox, 8)
+addStroke(fenBox)
+create("UIPadding", {
+    PaddingTop = UDim.new(0, 7),
+    PaddingBottom = UDim.new(0, 5),
+    PaddingLeft = UDim.new(0, 8),
+    PaddingRight = UDim.new(0, 8),
+}, fenBox)
+
+local loadFenButton = makeButton(scroll, "LOAD FEN", UDim2.fromOffset(0, 88), UDim2.new(0.32, -3, 0, 32), COLORS.Blue)
+local resetButton = makeButton(scroll, "NEW GAME", UDim2.new(0.34, 0, 0, 88), UDim2.new(0.32, -3, 0, 32), COLORS.PanelAlt)
+local flipButton = makeButton(scroll, "FLIP BOARD", UDim2.new(0.68, 0, 0, 88), UDim2.new(0.32, 0, 0, 32), COLORS.PanelAlt)
+
+local boardFrame = create("Frame", {
+    Name = "LocalBoard",
+    Position = UDim2.fromOffset(15, 130),
+    Size = UDim2.fromOffset(CONFIG.BoardSize, CONFIG.BoardSize),
+    BackgroundColor3 = COLORS.DarkSquare,
+    BorderSizePixel = 0,
+}, scroll)
+addCorner(boardFrame, 5)
+create("UIStroke", { Color = Color3.fromRGB(13, 18, 19), Thickness = 1.4 }, boardFrame)
+
+local boardButtons = {}
+for displayRank = 7, 0, -1 do
+    for displayFile = 0, 7 do
+        local file = displayFile
+        local rank = displayRank
+        local index = square(file, rank)
+        local isLight = (file + rank) % 2 == 1
+        local button = create("TextButton", {
+            Name = "Square_" .. squareName(index),
+            Position = UDim2.new(displayFile / 8, 0, (7 - displayRank) / 8, 0),
+            Size = UDim2.new(1 / 8, 0, 1 / 8, 0),
+            BackgroundColor3 = isLight and COLORS.LightSquare or COLORS.DarkSquare,
+            BorderSizePixel = 0,
+            Text = "",
+            TextSize = 31,
+            Font = Enum.Font.Gotham,
+            TextColor3 = Color3.fromRGB(23, 25, 30),
+            AutoButtonColor = false,
+        }, boardFrame)
+        boardButtons[index] = button
+    end
+end
+
+local hintLabel = makeLabel(scroll, "BEST MOVE: ---", UDim2.fromOffset(1, 482), UDim2.new(1, -2, 0, 25), 14, COLORS.Accent, Enum.TextXAlignment.Center)
+local hintDetail = makeLabel(scroll, "Tap a piece, then tap a highlighted square.", UDim2.fromOffset(1, 506), UDim2.new(1, -2, 0, 20), 10, COLORS.Muted, Enum.TextXAlignment.Center)
+
+local analyzeButton = makeButton(scroll, "ANALYZE", UDim2.fromOffset(0, 534), UDim2.new(0.34, -3, 0, 39), COLORS.AccentDark, 13)
+local playBestButton = makeButton(scroll, "PLAY BEST", UDim2.new(0.34, 0, 0, 534), UDim2.new(0.33, -3, 0, 39), COLORS.Blue, 12)
+local undoButton = makeButton(scroll, "UNDO", UDim2.new(0.67, 0, 0, 534), UDim2.new(0.33, 0, 0, 39), COLORS.PanelAlt, 12)
+
+local autoButton = makeButton(scroll, "AUTO PLAY: OFF", UDim2.fromOffset(0, 579), UDim2.new(0.48, -3, 0, 37), COLORS.Red, 11)
+local autoSideButton = makeButton(scroll, "AUTO SIDE: BOTH", UDim2.new(0.50, 0, 0, 579), UDim2.new(0.50, 0, 0, 37), COLORS.PanelAlt, 11)
+
+local depthButton = makeButton(scroll, "DEPTH: 4 · Strong", UDim2.fromOffset(0, 621), UDim2.new(0.48, -3, 0, 34), COLORS.PanelAlt, 11)
+local stopButton = makeButton(scroll, "STOP ANALYSIS", UDim2.new(0.50, 0, 0, 621), UDim2.new(0.50, 0, 0, 34), COLORS.Red, 11)
+
+local resultCard = create("Frame", {
+    Name = "AnalysisResult",
+    Position = UDim2.fromOffset(0, 662),
+    Size = UDim2.new(1, 0, 0, 126),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 0,
+}, scroll)
+addCorner(resultCard, 10)
+addStroke(resultCard)
+makeLabel(resultCard, "EVALUATION", UDim2.fromOffset(11, 6), UDim2.new(0.6, 0, 0, 17), 9, COLORS.Muted)
+local scoreLabel = makeLabel(resultCard, "0.00", UDim2.fromOffset(11, 22), UDim2.new(0.48, 0, 0, 35), 25, COLORS.Accent)
+local depthLabel = makeLabel(resultCard, "Depth: 0", UDim2.new(0.52, 0, 0, 10), UDim2.new(0.45, 0, 0, 18), 10, COLORS.Text)
+local nodesLabel = makeLabel(resultCard, "Nodes: 0", UDim2.new(0.52, 0, 0, 29), UDim2.new(0.45, 0, 0, 18), 10, COLORS.Muted)
+local sourceLabel = makeLabel(resultCard, "Engine: built-in", UDim2.new(0.52, 0, 0, 48), UDim2.new(0.45, 0, 0, 18), 9, COLORS.Muted)
+local pvLabel = makeLabel(resultCard, "PV: ---", UDim2.fromOffset(11, 65), UDim2.new(1, -22, 0, 20), 10, COLORS.Text)
+local statusLabel = makeLabel(resultCard, "READY", UDim2.fromOffset(11, 94), UDim2.new(1, -22, 0, 20), 10, COLORS.Accent)
+
+local topMovesCard = create("Frame", {
+    Name = "TopMoves",
+    Position = UDim2.fromOffset(0, 796),
+    Size = UDim2.new(1, 0, 0, 84),
+    BackgroundColor3 = COLORS.Panel,
+    BorderSizePixel = 0,
+}, scroll)
+addCorner(topMovesCard, 9)
+makeLabel(topMovesCard, "TOP CANDIDATES", UDim2.fromOffset(10, 4), UDim2.new(1, -20, 0, 16), 9, COLORS.Muted)
+local topMovesLabel = makeLabel(topMovesCard, "1. ---     2. ---     3. ---", UDim2.fromOffset(10, 23), UDim2.new(1, -20, 0, 22), 11, COLORS.Text)
+local historyLabel = makeLabel(scroll, "HISTORY: (empty)", UDim2.fromOffset(2, 887), UDim2.new(1, -4, 0, 40), 10, COLORS.Muted)
+
+local function setStatus(text, color)
+    statusLabel.Text = text
+    statusLabel.TextColor3 = color or COLORS.Accent
+end
+
+local function updateDepthButton()
+    local selected = CONFIG.SearchDepths[State.depthIndex]
+    depthButton.Text = string.format("DEPTH: %d · %s", selected.depth, selected.label)
+end
+
+local function updateAutoButtons()
+    autoButton.Text = State.autoPlay and "AUTO PLAY: ON" or "AUTO PLAY: OFF"
+    autoButton.BackgroundColor3 = State.autoPlay and COLORS.AccentDark or COLORS.Red
+    local names = { "WHITE", "BLACK", "BOTH" }
+    autoSideButton.Text = "AUTO SIDE: " .. names[State.autoSideIndex]
+end
+
+local function updateMoveHistoryText()
+    local first = math.max(1, #State.moveHistory - CONFIG.MaximumVisibleMoves + 1)
+    local visible = {}
+    for index = first, #State.moveHistory do
+        visible[#visible + 1] = State.moveHistory[index]
+    end
+    historyLabel.Text = #visible > 0 and "HISTORY: " .. table.concat(visible, "  ") or "HISTORY: (empty)"
+end
+
+local function clearBestHighlight()
+    State.bestMove = nil
+end
+
+local function renderBoard()
+    local position = State.currentPosition
+    local legalForSelection = {}
+    for _, move in ipairs(State.legalTargets) do
+        legalForSelection[move.to] = true
+    end
+
+    for displayRank = 7, 0, -1 do
+        for displayFile = 0, 7 do
+            local file = State.boardFlipped and (7 - displayFile) or displayFile
+            local rank = State.boardFlipped and (7 - displayRank) or displayRank
+            local index = square(file, rank)
+            local button = boardButtons[index]
+            local piece = position.board[index]
+            button.Text = PIECE_GLYPHS[piece] or ""
+            button.Position = UDim2.new(displayFile / 8, 0, (7 - displayRank) / 8, 0)
+            button.BackgroundColor3 = (file + rank) % 2 == 1 and COLORS.LightSquare or COLORS.DarkSquare
+
+            if State.bestMove and State.bestMove.from == index then
+                button.BackgroundColor3 = COLORS.BestFrom
+            elseif State.bestMove and State.bestMove.to == index then
+                button.BackgroundColor3 = COLORS.BestTo
+            end
+            if legalForSelection[index] then
+                button.BackgroundColor3 = COLORS.Legal
+            end
+            if State.selectedSquare == index then
+                button.BackgroundColor3 = COLORS.Selected
+            end
+            if piece ~= "" then
+                button.TextColor3 = isWhitePiece(piece) and Color3.fromRGB(250, 250, 245) or Color3.fromRGB(22, 25, 31)
+                button.TextStrokeTransparency = isWhitePiece(piece) and 0.15 or 0.65
+                button.TextStrokeColor3 = isWhitePiece(piece) and Color3.fromRGB(28, 31, 34) or Color3.fromRGB(225, 225, 215)
+            else
+                button.TextStrokeTransparency = 1
+            end
+        end
+    end
+end
+
+local function savePositionForUndo()
+    if #State.positionHistory >= CONFIG.MaximumHistory then
+        table.remove(State.positionHistory, 1)
+    end
+    State.positionHistory[#State.positionHistory + 1] = clonePosition(State.currentPosition)
+end
+
+local function applyLocalMove(move, record)
+    if not move then
+        return false
+    end
+    local legalMove = moveFromUci(State.currentPosition, moveToUci(move))
+    if not legalMove then
+        return false
+    end
+    savePositionForUndo()
+    local uci = moveToUci(legalMove)
+    State.currentPosition = applyMove(State.currentPosition, legalMove)
+    if record ~= false then
+        State.moveHistory[#State.moveHistory + 1] = uci
+    end
+    State.selectedSquare = nil
+    State.legalTargets = {}
+    clearBestHighlight()
+    State.lastAnalysis = nil
+    fenBox.Text = positionToFen(State.currentPosition)
+    updateMoveHistoryText()
+    local status, kind = gameStatus(State.currentPosition)
+    setStatus(status, kind == "mate" and COLORS.Red or kind == "check" and COLORS.Yellow or COLORS.Accent)
+    renderBoard()
+    return true
+end
+
+local function selectSquare(index)
+    local piece = State.currentPosition.board[index]
+    local movingSide = State.currentPosition.whiteToMove
+    if piece == "" or pieceColor(piece) ~= movingSide then
+        State.selectedSquare = nil
+        State.legalTargets = {}
+        renderBoard()
+        return
+    end
+    State.selectedSquare = index
+    State.legalTargets = {}
+    for _, move in ipairs(generateLegalMoves(State.currentPosition)) do
+        if move.from == index then
+            State.legalTargets[#State.legalTargets + 1] = move
+        end
+    end
+    renderBoard()
+end
+
+local function handleSquareTap(index)
+    if State.thinking then
+        return
+    end
+    if State.selectedSquare then
+        for _, move in ipairs(State.legalTargets) do
+            if move.to == index then
+                applyLocalMove(move, true)
+                return
+            end
+        end
+    end
+    local piece = State.currentPosition.board[index]
+    if piece ~= "" and pieceColor(piece) == State.currentPosition.whiteToMove then
+        selectSquare(index)
+    else
+        State.selectedSquare = nil
+        State.legalTargets = {}
+        renderBoard()
+    end
+end
+
+for index, button in pairs(boardButtons) do
+    button.Activated:Connect(function()
+        handleSquareTap(index)
+    end)
+end
+
+local function applyAnalysisToUI(result)
+    State.lastAnalysis = result
+    State.bestMove = result.best and moveFromUci(State.currentPosition, result.best) or nil
+    State.bestResults = result.topMoves or {}
+    hintLabel.Text = "BEST MOVE: " .. (result.best and result.best:upper() or "NO LEGAL MOVE")
+    if result.best then
+        local from = result.best:sub(1, 2):upper()
+        local to = result.best:sub(3, 4):upper()
+        local promotion = result.best:sub(5, 5)
+        hintDetail.Text = "FROM " .. from .. "  →  TO " .. to
+        if promotion ~= "" then
+            hintDetail.Text = hintDetail.Text .. "  ·  PROMOTE " .. promotion:upper()
+        end
+    else
+        hintDetail.Text = "No legal move is available in this position."
+    end
+    scoreLabel.Text = result.scoreText or scoreToText(result.score or 0)
+    depthLabel.Text = "Depth: " .. tostring(result.depth or 0)
+    nodesLabel.Text = "Nodes: " .. tostring(result.nodes or 0)
+    sourceLabel.Text = "Engine: " .. tostring(result.source or "built-in")
+    pvLabel.Text = "PV: " .. (#(result.pv or {}) > 0 and table.concat(result.pv, " ") or "---")
+
+    local candidates = {}
+    for index, item in ipairs(result.topMoves or {}) do
+        candidates[#candidates + 1] = tostring(index) .. ". " .. item.uci:upper() .. " (" .. item.text .. ")"
+    end
+    topMovesLabel.Text = #candidates > 0 and table.concat(candidates, "     ") or "No candidate moves"
+    renderBoard()
+end
+
+local function runAnalysisSynchronously(position, depthConfig, cancelled)
+    return analyzeWithAdapter(position, {
+        depth = depthConfig.depth,
+        seconds = depthConfig.seconds,
+        multiPv = CONFIG.MultiPV,
+        cancelled = cancelled,
+    })
+end
+
+local function analyzePosition()
+    if not State.alive or State.thinking then
+        return
+    end
+    State.token = State.token + 1
+    local token = State.token
+    local positionSnapshot = clonePosition(State.currentPosition)
+    local depthConfig = CONFIG.SearchDepths[State.depthIndex]
+    State.thinking = true
+    analyzeButton.Text = "SEARCHING..."
+    setStatus("ANALYZING POSITION", COLORS.Yellow)
+    hintLabel.Text = "BEST MOVE: SEARCHING..."
+    hintDetail.Text = "Searching legal moves and evaluating the position."
+
+    task.spawn(function()
+        local function cancelled()
+            return not State.alive or token ~= State.token or not gui.Parent
+        end
+        local ok, result = pcall(function()
+            return runAnalysisSynchronously(positionSnapshot, depthConfig, cancelled)
+        end)
+        if cancelled() then
+            return
+        end
+        State.thinking = false
+        analyzeButton.Text = "ANALYZE"
+        if not ok then
+            setStatus("ANALYSIS ERROR: " .. tostring(result):sub(1, 70), COLORS.Red)
+            return
+        end
+        applyAnalysisToUI(result)
+        if result.best then
+            setStatus("ANALYSIS COMPLETE", COLORS.Accent)
+        else
+            local status = gameStatus(State.currentPosition)
+            setStatus(status, COLORS.Yellow)
+        end
+    end)
+end
+
+local function playCurrentBest()
+    if not State.lastAnalysis or not State.lastAnalysis.best then
+        setStatus("ANALYZE FIRST", COLORS.Yellow)
+        return
+    end
+    local move = moveFromUci(State.currentPosition, State.lastAnalysis.best)
+    if not move then
+        setStatus("BEST MOVE IS NO LONGER LEGAL", COLORS.Red)
+        return
+    end
+    applyLocalMove(move, true)
+end
+
+local function undoMove()
+    State.token = State.token + 1
+    State.thinking = false
+    if #State.positionHistory == 0 then
+        setStatus("NOTHING TO UNDO", COLORS.Yellow)
+        return
+    end
+    State.currentPosition = table.remove(State.positionHistory)
+    table.remove(State.moveHistory)
+    State.selectedSquare = nil
+    State.legalTargets = {}
+    State.lastAnalysis = nil
+    State.bestResults = {}
+    clearBestHighlight()
+    fenBox.Text = positionToFen(State.currentPosition)
+    updateMoveHistoryText()
+    local status = gameStatus(State.currentPosition)
+    setStatus(status, COLORS.Accent)
+    renderBoard()
+end
+
+local function loadFenFromInput()
+    State.token = State.token + 1
+    State.thinking = false
+    local position, errorText = fenToPosition(fenBox.Text)
+    if not position then
+        setStatus("INVALID FEN: " .. tostring(errorText), COLORS.Red)
+        return
+    end
+    State.currentPosition = position
+    State.positionHistory = {}
+    State.moveHistory = {}
+    State.selectedSquare = nil
+    State.legalTargets = {}
+    State.lastAnalysis = nil
+    State.bestResults = {}
+    clearBestHighlight()
+    fenBox.Text = positionToFen(position)
+    scoreLabel.Text = "0.00"
+    depthLabel.Text = "Depth: 0"
+    nodesLabel.Text = "Nodes: 0"
+    sourceLabel.Text = "Engine: ready"
+    pvLabel.Text = "PV: ---"
+    hintLabel.Text = "BEST MOVE: ---"
+    hintDetail.Text = "Position loaded. Press ANALYZE."
+    updateMoveHistoryText()
+    local status = gameStatus(position)
+    setStatus(status, COLORS.Accent)
+    renderBoard()
+end
+
+local function resetGame()
+    State.token = State.token + 1
+    State.thinking = false
+    State.autoLoopToken = State.autoLoopToken + 1
+    State.autoPlay = false
+    State.currentPosition = assert(fenToPosition(START_FEN))
+    State.positionHistory = {}
+    State.moveHistory = {}
+    State.selectedSquare = nil
+    State.legalTargets = {}
+    State.lastAnalysis = nil
+    State.bestResults = {}
+    clearBestHighlight()
+    fenBox.Text = START_FEN
+    scoreLabel.Text = "0.00"
+    depthLabel.Text = "Depth: 0"
+    nodesLabel.Text = "Nodes: 0"
+    sourceLabel.Text = "Engine: built-in"
+    pvLabel.Text = "PV: ---"
+    hintLabel.Text = "BEST MOVE: ---"
+    hintDetail.Text = "Tap a piece, then tap a highlighted square."
+    updateAutoButtons()
+    updateMoveHistoryText()
+    setStatus("NEW GAME READY", COLORS.Accent)
+    renderBoard()
+end
+
+local function toggleAutoPlay()
+    State.autoPlay = not State.autoPlay
+    State.autoLoopToken = State.autoLoopToken + 1
+    local loopToken = State.autoLoopToken
+    updateAutoButtons()
+    if not State.autoPlay then
+        setStatus("AUTO PLAY STOPPED", COLORS.Yellow)
+        return
+    end
+
+    setStatus("AUTO PLAY ACTIVE ON LOCAL BOARD", COLORS.Accent)
+    task.spawn(function()
+        while State.alive and State.autoPlay and loopToken == State.autoLoopToken and gui.Parent do
+            if State.thinking then
+                task.wait(0.1)
+            else
+                local statusText = gameStatus(State.currentPosition)
+                local terminal = statusText:find("CHECKMATE", 1, true)
+                    or statusText:find("STALEMATE", 1, true)
+                    or statusText:find("DRAW", 1, true)
+                if terminal then
+                    State.autoPlay = false
+                    updateAutoButtons()
+                    setStatus(statusText, COLORS.Yellow)
+                    break
+                end
+
+                local sideIndex = State.currentPosition.whiteToMove and 1 or 2
+                local shouldMove = State.autoSideIndex == 3
+                    or State.autoSideIndex == sideIndex
+                if shouldMove then
+                    local positionSnapshot = clonePosition(State.currentPosition)
+                    local depthConfig = CONFIG.SearchDepths[State.depthIndex]
+                    State.thinking = true
+                    analyzeButton.Text = "AUTO SEARCH..."
+                    local ok, result = pcall(function()
+                        return runAnalysisSynchronously(positionSnapshot, depthConfig, function()
+                            return not State.alive or not State.autoPlay or loopToken ~= State.autoLoopToken or not gui.Parent
+                        end)
+                    end)
+                    State.thinking = false
+                    analyzeButton.Text = "ANALYZE"
+                    if not State.autoPlay or loopToken ~= State.autoLoopToken then
+                        break
+                    end
+                    if ok and result and result.best then
+                        applyAnalysisToUI(result)
+                        local move = moveFromUci(State.currentPosition, result.best)
+                        if move then
+                            applyLocalMove(move, true)
+                            setStatus("AUTO PLAY: " .. result.best:upper(), COLORS.Accent)
+                        else
+                            setStatus("AUTO MOVE REJECTED — NOT LEGAL", COLORS.Red)
+                            State.autoPlay = false
+                            updateAutoButtons()
+                            break
+                        end
+                    else
+                        setStatus("AUTO PLAY COULD NOT FIND A MOVE", COLORS.Red)
+                        State.autoPlay = false
+                        updateAutoButtons()
+                        break
+                    end
+                    task.wait(0.3)
+                else
+                    task.wait(0.15)
+                end
+            end
+        end
+    end)
+end
+
+loadFenButton.Activated:Connect(loadFenFromInput)
+resetButton.Activated:Connect(resetGame)
+flipButton.Activated:Connect(function()
+    State.boardFlipped = not State.boardFlipped
+    renderBoard()
+end)
+analyzeButton.Activated:Connect(analyzePosition)
+playBestButton.Activated:Connect(playCurrentBest)
+undoButton.Activated:Connect(undoMove)
+autoButton.Activated:Connect(toggleAutoPlay)
+autoSideButton.Activated:Connect(function()
+    State.autoSideIndex = State.autoSideIndex % 3 + 1
+    updateAutoButtons()
+end)
+depthButton.Activated:Connect(function()
+    State.depthIndex = State.depthIndex % #CONFIG.SearchDepths + 1
+    updateDepthButton()
+    setStatus("SEARCH PROFILE: " .. CONFIG.SearchDepths[State.depthIndex].label, COLORS.Blue)
+end)
+stopButton.Activated:Connect(function()
+    State.token = State.token + 1
+    State.thinking = false
+    State.autoLoopToken = State.autoLoopToken + 1
+    State.autoPlay = false
+    updateAutoButtons()
+    analyzeButton.Text = "ANALYZE"
+    setStatus("ANALYSIS / AUTO PLAY STOPPED", COLORS.Red)
+end)
+
+minimizeButton.Activated:Connect(function()
+    State.minimized = not State.minimized
+    scroll.Visible = not State.minimized
+    main.Size = State.minimized
+        and UDim2.fromOffset(CONFIG.WindowWidth, 43)
+        or UDim2.fromOffset(CONFIG.WindowWidth, CONFIG.WindowHeight)
+    minimizeButton.Text = State.minimized and "+" or "—"
+    updateScale()
+end)
+
+closeButton.Activated:Connect(function()
+    State.alive = false
+    State.token = State.token + 1
+    State.autoLoopToken = State.autoLoopToken + 1
+    State.autoPlay = false
+    gui:Destroy()
+end)
+
+local dragging = false
+local dragStart = nil
+local startPosition = nil
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPosition = main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging then
+        return
+    end
+    if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end)
+
+updateDepthButton()
+updateAutoButtons()
+updateMoveHistoryText()
+renderBoard()
+local initialStatus = gameStatus(State.currentPosition)
+setStatus(SELF_TEST_OK and initialStatus or "ENGINE SELF-TEST FAILED — SEE OUTPUT", SELF_TEST_OK and COLORS.Accent or COLORS.Red)
+
+print("[RoChess Mobile 3.0] Loaded. Built-in engine is ready; auto-play is restricted to the local board.")
